@@ -1920,7 +1920,15 @@ class HTMLDocumentBackend(DeclarativeDocumentBackend):
                     new_nodes.remove(current_p)
             current_p = None
 
-        paragraphs = soup.select(f"p:has({','.join(tag for tag in _PARA_BREAKERS)})")
+        # Same result as `soup.select("p:has(<breakers>)")`, in document order.
+        # The CSS `:has()` selector checks the full subtree of every <p>, which
+        # is slow on large pages; walking up from each breaker is not.
+        breaker_parent_ids: set[int] = set()
+        for breaker in soup.find_all(list(_PARA_BREAKERS)):
+            for ancestor in breaker.parents:
+                if ancestor.name == "p":
+                    breaker_parent_ids.add(id(ancestor))
+        paragraphs = [p for p in soup.find_all("p") if id(p) in breaker_parent_ids]
 
         for p in paragraphs:
             parent = p.parent
@@ -2358,14 +2366,16 @@ class HTMLDocumentBackend(DeclarativeDocumentBackend):
                         # the <br> tag itself has no rendered bbox.
                         _flush_buffer()
                     continue
-                has_block_descendants = bool(
-                    node.find(_BLOCK_TAGS)
-                    or node.find("input")
-                    or node.find(
-                        lambda item: (
-                            isinstance(item, Tag) and self._is_custom_checkbox_tag(item)
-                        )
+                # One pass over the subtree: three separate `find` calls scan
+                # the whole subtree up to three times when nothing matches.
+                has_block_descendants = any(
+                    isinstance(item, Tag)
+                    and (
+                        item.name in _BLOCK_TAGS
+                        or item.name == "input"
+                        or self._is_custom_checkbox_tag(item)
                     )
+                    for item in node.descendants
                 )
                 has_pending_form_fields = self._has_pending_form_field_in_subtree(node)
                 if self._is_form_container(node):
@@ -3339,12 +3349,10 @@ class HTMLDocumentBackend(DeclarativeDocumentBackend):
                 ]
                 custom_checkboxes_in_li = [
                     checkbox_tag
-                    for checkbox_tag in li.find_all(
-                        lambda item: (
-                            isinstance(item, Tag) and self._is_custom_checkbox_tag(item)
-                        )
-                    )
-                    if checkbox_tag.find_parent("li") is li
+                    for checkbox_tag in li.descendants
+                    if isinstance(checkbox_tag, Tag)
+                    and self._is_custom_checkbox_tag(checkbox_tag)
+                    and checkbox_tag.find_parent("li") is li
                 ]
 
                 # GFM task-list form: the whole <li> is a bare checkbox input
@@ -4195,10 +4203,13 @@ class HTMLDocumentBackend(DeclarativeDocumentBackend):
             if input_id:
                 # Collect labels explicitly pointing to this checkbox/radio.
                 if self.soup is not None:
-                    for label_tag in self.soup.find_all(
-                        "label", attrs={"for": input_id}
-                    ):
-                        if isinstance(label_tag, Tag):
+                    # A name-only `find_all` takes the fast path in bs4; an
+                    # `attrs` filter makes it evaluate rules on every tag.
+                    for label_tag in self.soup.find_all("label"):
+                        if (
+                            isinstance(label_tag, Tag)
+                            and label_tag.get("for") == input_id
+                        ):
                             _add_label_tag(label_tag)
                 # Backward-compatible local search (same parent container).
                 if parent is not None:
